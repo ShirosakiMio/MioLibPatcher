@@ -64,6 +64,7 @@ public class MainAgent {
         transformers.add(new LinuxOperatingSystemFFMTransformer());
         transformers.add(new SodiumLikeModTransformer());
         transformers.add(new SQLTransformer());
+        transformers.add(new MessageBufferTransformer());
         transformers.add(new FabricLoaderTransformer());
         transformers.add(new ForgeModDirTransformer());
         transformers.add(new CreateTransformer());

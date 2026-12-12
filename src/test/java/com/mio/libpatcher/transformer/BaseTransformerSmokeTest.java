@@ -14,9 +14,11 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -266,5 +268,62 @@ class BaseTransformerSmokeTest {
         } finally {
             System.clearProperty("miolibpatcher.asmBackport");
         }
+    }
+
+    @Test
+    void messageBuffer() throws Throwable {
+        // MTR 等模组打包 msgpack 时剔除了 MessageBufferU，而 msgpack 在 java.runtime.name
+        // 含 android 时强制使用它。补丁应把该判定改为 false，回退 Unsafe 实现。
+        byte[] original = readAllBytes(getClass()
+                .getResourceAsStream("/org/msgpack/core/buffer/MessageBuffer.class"));
+        String runtimeName = System.getProperty("java.runtime.name");
+        try {
+            System.setProperty("java.runtime.name", "OpenJDK Android Runtime Environment");
+            // 对照组：未打补丁的 msgpack 会走 universal 实现
+            assertTrue(isUniversalBuffer(original), "未打补丁时 isUniversalBuffer 应为 true");
+
+            ClassPool pool = ClassPool.getDefault();
+            CtClass cc = pool.makeClass(new ByteArrayInputStream(original));
+            try {
+                new MessageBufferTransformer().transform(cc);
+                assertFalse(isUniversalBuffer(cc.toBytecode()), "打补丁后 isUniversalBuffer 应为 false");
+            } finally {
+                cc.detach();
+            }
+        } finally {
+            if (runtimeName == null) {
+                System.clearProperty("java.runtime.name");
+            } else {
+                System.setProperty("java.runtime.name", runtimeName);
+            }
+        }
+    }
+
+    private static boolean isUniversalBuffer(byte[] bytes) throws Exception {
+        ClassLoader loader = new ClassLoader(BaseTransformerSmokeTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if ("org.msgpack.core.buffer.MessageBuffer".equals(name)) {
+                    Class<?> clazz = findClass(name);
+                    if (resolve) {
+                        resolveClass(clazz);
+                    }
+                    return clazz;
+                }
+                return super.loadClass(name, resolve);
+            }
+
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if (!"org.msgpack.core.buffer.MessageBuffer".equals(name)) {
+                    throw new ClassNotFoundException(name);
+                }
+                return defineClass(name, bytes, 0, bytes.length);
+            }
+        };
+        Field field = loader.loadClass("org.msgpack.core.buffer.MessageBuffer")
+                .getDeclaredField("isUniversalBuffer");
+        field.setAccessible(true);
+        return field.getBoolean(null);
     }
 }

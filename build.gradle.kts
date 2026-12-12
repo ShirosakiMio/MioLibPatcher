@@ -12,6 +12,7 @@ dependencies {
     implementation("org.javassist:javassist:3.29.2-GA")
     testImplementation("org.junit.jupiter:junit-jupiter:5.8.2")
     testImplementation("com.github.oshi:oshi-core:5.8.5")
+    testImplementation("org.msgpack:msgpack-core:0.9.0")
 }
 
 java {
