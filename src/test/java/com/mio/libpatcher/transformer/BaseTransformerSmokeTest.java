@@ -1,6 +1,7 @@
 package com.mio.libpatcher.transformer;
 
 import com.mio.libpatcher.transformer.oshi.CentralProcessor;
+import com.mio.libpatcher.transformer.oshi.LinuxLibcFunctionsTransformer;
 import com.mio.libpatcher.transformer.oshi.ProcessorIdentifierTransformer;
 import javassist.ClassPool;
 import javassist.CtClass;
@@ -8,6 +9,7 @@ import javassist.CtConstructor;
 import javassist.CtField;
 import javassist.CtMethod;
 import javassist.CtNewConstructor;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
@@ -15,10 +17,18 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.util.NoSuchElementException;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -183,6 +193,79 @@ class BaseTransformerSmokeTest {
         Object[] arr = (Object[]) clazz.getMethod("getProcessors").invoke(instance);
         assertEquals(Runtime.getRuntime().availableProcessors(), arr.length);
         assertEquals("oshi.software.os.linux.proc.CentralProcessor", arr[0].getClass().getName());
+    }
+
+    @Test
+    void linuxLibcFunctionsOshi7x() throws Throwable {
+        // oshi 7.x（FFM）的 LinuxLibcFunctions 在 clinit 中急切绑定全部 libc 符号，bionic 缺 utmpx。
+        // 桩逻辑必须注入到目标类自身：游戏侧类加载器（Fabric Knot 等）不加载 agent jar 里的类，
+        // 注入外部类引用会在 clinit 执行时抛 NoClassDefFoundError（oshi 初始化失败、崩溃报告硬件段报废）。
+        Assumptions.assumeTrue(ffmAvailable(), "需要 JDK 22+ 的 java.lang.foreign");
+        ClassPool pool = new ClassPool(true);
+        CtClass cc = pool.makeClass("oshi.ffm.platform.linux.LinuxLibcFunctions");
+        cc.addField(CtField.make("private static java.lang.foreign.MemorySegment seg;", cc));
+        CtConstructor clinit = cc.makeClassInitializer();
+        clinit.setBody("{"
+                + "java.lang.foreign.SymbolLookup libc = java.lang.foreign.Linker.nativeLinker().defaultLookup();"
+                + "seg = libc.findOrThrow(\"setutxent\");"
+                + "}");
+        try {
+            new LinuxLibcFunctionsTransformer().transform(cc);
+            assertNotNull(cc.getDeclaredMethod("mioFindOrThrow"), "桩方法应注入目标类");
+            String bytecode = new String(cc.toBytecode(), StandardCharsets.ISO_8859_1);
+            assertFalse(bytecode.contains("com/mio/libpatcher"), "注入后的类不得引用补丁 jar 中的类");
+            assertTrue(bytecode.contains("mioFindOrThrow"), "clinit 应改道到桩方法");
+        } finally {
+            cc.detach();
+        }
+    }
+
+    @Test
+    void linuxLibcFunctionsStubFallback() throws Throwable {
+        // 桩逻辑随目标类注入后，注入的方法应保持原 OshiLibcFunctionsStub 的回退语义：
+        // setutxent 等缺失符号回退到 getpid，未列出的符号仍抛 NoSuchElementException。
+        Assumptions.assumeTrue(ffmAvailable(), "需要 JDK 22+ 的 java.lang.foreign");
+        ClassPool pool = new ClassPool(true);
+        CtClass cc = pool.makeClass("oshi.ffm.platform.linux.LinuxLibcFunctions");
+        cc.addField(CtField.make("private static java.lang.foreign.MemorySegment seg;", cc));
+        cc.makeClassInitializer();
+        try {
+            new LinuxLibcFunctionsTransformer().transform(cc);
+            Class<?> clazz = new ClassLoader(getClass().getClassLoader()) {
+                Class<?> define(String className, byte[] bytes) {
+                    return defineClass(className, bytes, 0, bytes.length);
+                }
+            }.define(cc.getName(), cc.toBytecode());
+            Class<?> symbolLookupType = Class.forName("java.lang.foreign.SymbolLookup");
+            Object stubSegment = Class.forName("java.lang.foreign.MemorySegment")
+                    .getMethod("ofAddress", long.class).invoke(null, 0L);
+            Object lookup = Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[] {symbolLookupType},
+                    (proxy, method, args) -> {
+                        if ("find".equals(method.getName())) {
+                            return "getpid".equals(args[0]) ? Optional.of(stubSegment) : Optional.empty();
+                        }
+                        return null;
+                    });
+            Method helper = clazz.getDeclaredMethod("mioFindOrThrow", symbolLookupType, String.class);
+            helper.setAccessible(true);
+            assertSame(stubSegment, helper.invoke(null, lookup, "setutxent"), "缺失符号应回退到 getpid");
+            InvocationTargetException missing = assertThrows(InvocationTargetException.class,
+                    () -> helper.invoke(null, lookup, "getloadavg"));
+            assertTrue(missing.getCause() instanceof NoSuchElementException);
+            assertEquals("Symbol not found: getloadavg", missing.getCause().getMessage());
+        } finally {
+            cc.detach();
+        }
+    }
+
+    private static boolean ffmAvailable() {
+        try {
+            Class.forName("java.lang.foreign.SymbolLookup");
+            return true;
+        } catch (ClassNotFoundException | LinkageError e) {
+            return false;
+        }
     }
 
     @Test
